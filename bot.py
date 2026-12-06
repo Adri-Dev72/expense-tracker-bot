@@ -2,42 +2,34 @@ import os
 from datetime import datetime
 from dotenv import load_dotenv
 from telegram import (
-    Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup,
+    Update, BotCommand, InlineKeyboardButton, InlineKeyboardMarkup,
+    ReplyKeyboardRemove,
 )
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler, MessageHandler,
     ContextTypes, filters,
 )
 
 import database
+import report
 from categories import DEFAULT_CATEGORIES
 
 load_dotenv()                      # opens the secret envelope (.env)
 TOKEN = os.getenv("BOT_TOKEN")     # takes the password out
 
-# ------------- The menu: buttons that stay at the bottom of the chat -------------
-BTN_CASH = "➕ Cash expense"
-BTN_LAST = "🧾 Last purchase"
-BTN_UNDO = "↩️ Undo last"
-BTN_CATS = "⚙️ My categories"
-MENU_LABELS = [BTN_CASH, BTN_LAST, BTN_UNDO, BTN_CATS]
+MAX_OPTIONS = 30     # the most categories one person can have
+PAGE_SIZE = 5        # expenses shown per page in the delete list
 
 
-def main_menu():
-    return ReplyKeyboardMarkup(
-        [[BTN_CASH, BTN_LAST], [BTN_UNDO, BTN_CATS]],
-        resize_keyboard=True,   # makes the buttons a comfortable size
-        is_persistent=True,     # keeps them visible all the time
-    )
+# =====================================================================
+#  Small helpers
+# =====================================================================
 
+def button(label, data):
+    """One inline button. 'data' is the secret word the bot gets when it's tapped."""
+    return InlineKeyboardButton(label, callback_data=data)
 
-def cancel_button():
-    return InlineKeyboardMarkup(
-        [[InlineKeyboardButton("❌ Cancel", callback_data="cancel")]]
-    )
-
-
-# ---------------- Small helpers ----------------
 
 def in_rows(buttons, per_row=2):
     """Groups a flat list of buttons into rows (two per row)."""
@@ -58,291 +50,474 @@ def pretty_time(iso_text):
     return datetime.fromisoformat(iso_text).strftime("%b %d, %I:%M %p")
 
 
+def plain(name):
+    """'🍔 Food' becomes 'food' (used to spot duplicate categories)."""
+    return name.split(" ", 1)[-1].lower()
+
+
 def cancel_flows(context):
     """Throws away every half-finished task (the 'sticky notes')."""
-    for key in ("setup", "pending", "mode", "cash"):
+    for key in ("quiz", "pending", "mode", "cash"):
         context.user_data.pop(key, None)
 
 
+async def safe_delete(bot, chat_id, message_id):
+    """Deletes a message. If it can't (already gone, too old), that's fine."""
+    try:
+        await bot.delete_message(chat_id=chat_id, message_id=message_id)
+    except TelegramError:
+        pass
+
+
+async def show(context, chat_id, text, keyboard, parse_mode=None):
+    """Shows a screen. It EDITS the one message the bot keeps on screen,
+    so the chat doesn't fill up. If there is no such message, it sends one."""
+    panel_id = context.user_data.get("panel_id")
+    if panel_id is not None:
+        try:
+            await context.bot.edit_message_text(
+                chat_id=chat_id, message_id=panel_id, text=text,
+                reply_markup=keyboard, parse_mode=parse_mode,
+            )
+            return
+        except BadRequest as error:
+            if "not modified" in str(error).lower():
+                return          # the screen is already exactly like this
+            # otherwise the old message is gone, so send a new one below
+    message = await context.bot.send_message(
+        chat_id=chat_id, text=text, reply_markup=keyboard, parse_mode=parse_mode,
+    )
+    context.user_data["panel_id"] = message.message_id
+
+
+# =====================================================================
+#  Keyboards (the buttons under each screen)
+# =====================================================================
+
+def home_keyboard():
+    return InlineKeyboardMarkup([
+        [button("➕ Cash expense", "cash"), button("📋 My expenses", "list")],
+        [button("🧾 Last purchase", "last"), button("🗑️ Delete expense", "dp:0")],
+        [button("⚙️ Categories", "cats"), button("❓ How it works", "help")],
+        [button("✅ Done", "done")],
+    ])
+
+
+def cancel_keyboard():
+    return InlineKeyboardMarkup([[button("❌ Cancel", "home")]])
+
+
 def category_keyboard(categories):
-    """One button per category, plus a Cancel button."""
-    buttons = [
-        InlineKeyboardButton(name, callback_data=f"cat:{i}")
-        for i, name in enumerate(categories)
-    ]
+    buttons = [button(name, f"cat:{i}") for i, name in enumerate(categories)]
     rows = in_rows(buttons)
-    rows.append([InlineKeyboardButton("❌ Cancel", callback_data="cancel")])
+    rows.append([button("❌ Cancel", "home")])
     return InlineKeyboardMarkup(rows)
 
 
-# ---------------- Setup quiz ----------------
+# =====================================================================
+#  Screens
+# =====================================================================
 
-def pick_keyboard(selected):
-    """The quiz buttons. A ✅ shows next to categories already tapped."""
-    buttons = []
-    for i, name in enumerate(DEFAULT_CATEGORIES):
-        mark = "✅ " if i in selected else ""
-        buttons.append(InlineKeyboardButton(mark + name, callback_data=f"pick:{i}"))
-    rows = in_rows(buttons)
-    rows.append([InlineKeyboardButton("➡️ Done", callback_data="pickdone")])
-    return InlineKeyboardMarkup(rows)
-
-
-async def begin_setup(message, context, user_id):
-    # If the person already has categories, start with those already ticked
-    existing = database.get_categories(user_id)
-    selected = {i for i, name in enumerate(DEFAULT_CATEGORIES) if name in existing}
-    custom = [name for name in existing if name not in DEFAULT_CATEGORIES]
-    # Sticky note: what they picked so far and which step they're on
-    context.user_data["setup"] = {"selected": selected, "custom": custom, "typing": False}
-    await message.reply_text(
-        "Let's choose your categories 🧭\n\n"
-        "Tap everything you spend money on, then press Done.",
-        reply_markup=pick_keyboard(selected),
-    )
+HELP_TEXT = (
+    "📖 How this bot works\n\n"
+    "💳 Card payments: once your phone is connected, each purchase will show up "
+    "here and you just tap a category. (Coming soon)\n\n"
+    "💵 Cash: tap ➕ Cash expense, type the amount, type what it was for, "
+    "and pick a category.\n\n"
+    "📋 See everything: My expenses shows this week, this month, or your latest 20.\n\n"
+    "🗑️ Mistakes: Delete expense lets you remove any of your latest purchases.\n\n"
+    "⚙️ Categories: add your own, or remove ones with a typo or that you "
+    "don't need anymore.\n\n"
+    "📊 Every Sunday at 8:00 am I will send your weekly table. A week runs from "
+    "Sunday 8:00 am to the next Sunday 8:00 am, so anything you spend after "
+    "8:00 am on a Sunday counts toward the following report. (Coming soon)\n\n"
+    "🧹 Every 30 minutes I will clean up this chat so your expenses are not "
+    "left on screen. (Coming soon)"
+)
 
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    cancel_flows(context)
-    user_id = update.effective_user.id
-    if database.get_categories(user_id):
-        await update.message.reply_text(
-            "👋 Welcome back! Use the buttons below.", reply_markup=main_menu()
-        )
-    else:
-        await update.message.reply_text("👋 Hi! I'm your expense bot.")
-        await begin_setup(update.message, context, user_id)
+async def show_help(context, chat_id):
+    await show(context, chat_id, HELP_TEXT,
+               InlineKeyboardMarkup([[button("✅ Understood", "understood")]]))
 
 
-async def pick_toggled(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """A category button was tapped: turn its ✅ on or off."""
-    query = update.callback_query
-    await query.answer()
-    state = context.user_data.get("setup")
-    if state is None:
-        await query.edit_message_text("This setup expired. Tap ⚙️ My categories to start again.")
-        return
-    index = int(query.data.split(":")[1])
-    if index in state["selected"]:
-        state["selected"].remove(index)
-    else:
-        state["selected"].add(index)
-    await query.edit_message_reply_markup(reply_markup=pick_keyboard(state["selected"]))
-
-
-async def pick_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Done with the buttons: now ask for custom categories."""
-    query = update.callback_query
-    state = context.user_data.get("setup")
-    if state is None:
-        await query.answer()
-        await query.edit_message_text("This setup expired. Tap ⚙️ My categories to start again.")
-        return
-    if not state["selected"]:
-        await query.answer("Pick at least one category first 🙂", show_alert=True)
-        return
-    await query.answer()
-    state["typing"] = True
-    await query.edit_message_text(
-        "Anything else you spend on that wasn't in the list?\n\n"
-        "Type its name (for example: Pets) and send it. "
-        "When you're finished, tap Done.",
-        reply_markup=InlineKeyboardMarkup(
-            [[InlineKeyboardButton("✅ Done", callback_data="setupdone")]]
-        ),
-    )
-
-
-async def add_custom_category(message, state, text):
-    """Saves a typed category name into the quiz's sticky note."""
-    if not 1 <= len(text) <= 20:
-        await message.reply_text("Please use a name between 1 and 20 characters.")
-        return
-    name = "📌 " + text[0].upper() + text[1:]
-    if name.lower() in [c.lower() for c in state["custom"]]:
-        await message.reply_text("You already added that one 🙂")
-        return
-    state["custom"].append(name)
-    await message.reply_text(f"➕ Added {name}\nType another one, or tap Done above.")
-
-
-async def setup_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Quiz finished: save the list for this person and show the menu."""
-    query = update.callback_query
-    await query.answer()
-    state = context.user_data.get("setup")
-    if state is None:
-        await query.edit_message_text("This setup expired. Tap ⚙️ My categories to start again.")
-        return
-    chosen = [DEFAULT_CATEGORIES[i] for i in sorted(state["selected"])] + state["custom"]
-    database.save_categories(update.effective_user.id, chosen)
-    del context.user_data["setup"]   # throw the sticky note away
-    await query.edit_message_text("🎉 All set! Your categories:\n\n" + "\n".join(chosen))
-    await context.bot.send_message(
-        chat_id=query.message.chat_id,
-        text="Use the buttons below anytime 👇",
-        reply_markup=main_menu(),
-    )
-
-
-# ---------------- Reading what the person types or taps ----------------
-
-async def text_received(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """The receptionist: decides where each typed message should go."""
-    message = update.effective_message
-    text = message.text.strip()
-
-    # 1) A menu button was tapped (the buttons send their label as text)
-    if text in MENU_LABELS:
-        await menu_tapped(update, context, text)
-        return
-
-    # 2) The setup quiz is waiting for a custom category name
-    state = context.user_data.get("setup")
-    if state is not None and state["typing"]:
-        await add_custom_category(message, state, text)
-        return
-
-    # 3) The cash flow is waiting for an amount or a description
-    mode = context.user_data.get("mode")
-    if mode == "cash_amount":
-        await cash_amount_received(update, context, text)
-    elif mode == "cash_what":
-        await cash_what_received(update, context, text)
-    else:
-        await message.reply_text("Please use the buttons below 👇", reply_markup=main_menu())
-
-
-async def menu_tapped(update: Update, context: ContextTypes.DEFAULT_TYPE, label):
-    cancel_flows(context)   # tapping a menu button always cancels any unfinished task
-    message = update.effective_message
-    user_id = update.effective_user.id
-
-    if label == BTN_CATS:
-        await begin_setup(message, context, user_id)
-        return
+async def open_menu(context, chat_id, user_id, notice=None):
+    """The home screen. A first-time person goes to the category quiz instead."""
     if not database.get_categories(user_id):
-        await message.reply_text("Let's choose your categories first 🧭")
-        await begin_setup(message, context, user_id)
+        await open_quiz(context, chat_id, user_id, first=True)
         return
-
-    if label == BTN_CASH:
-        context.user_data["mode"] = "cash_amount"
-        await message.reply_text(
-            "💵 How much did you spend?\nType the amount, for example: 12.50",
-            reply_markup=cancel_button(),
-        )
-    elif label == BTN_LAST:
-        row = database.get_last_expense(user_id)
-        if row is None:
-            await message.reply_text("No expenses yet. Tap ➕ Cash expense to add one.")
-            return
-        amount, merchant, category, created_at = row
-        await message.reply_text(
-            f"🧾 Last purchase: {merchant} · ${amount:.2f} · {category}\n"
-            f"🕒 {pretty_time(created_at)}"
-        )
-    elif label == BTN_UNDO:
-        row = database.get_last_expense(user_id)
-        if row is None:
-            await message.reply_text("Nothing to undo yet.")
-            return
-        amount, merchant, category, created_at = row
-        await message.reply_text(
-            f"Remove your last purchase?\n\n🧾 {merchant} · ${amount:.2f} · {category}",
-            reply_markup=InlineKeyboardMarkup([[
-                InlineKeyboardButton("🗑️ Yes, remove it", callback_data="undo:yes"),
-                InlineKeyboardButton("Keep it", callback_data="undo:no"),
-            ]]),
-        )
+    text = "🏠 Expense Tracker\nWhat would you like to do?"
+    if notice:
+        text = notice + "\n\n" + text
+    await show(context, chat_id, text, home_keyboard())
 
 
-# ---------------- Cash expense (guided) ----------------
+# ---------------- Categories (the quiz) ----------------
 
-async def cash_amount_received(update, context, text):
+def quiz_text(notice=None):
+    text = (
+        "🧭 Your categories\n\n"
+        "Tap the ones you spend money on (✅ = included).\n"
+        "Don't see yours? Just type its name and send it, and I'll add it to this list.\n"
+        "Made a typo, or don't need one anymore? Tap it to untick it, then press Save."
+    )
+    return notice + "\n\n" + text if notice else text
+
+
+def quiz_keyboard(quiz):
+    buttons = []
+    for i, name in enumerate(quiz["options"]):
+        mark = "✅ " if i in quiz["selected"] else ""
+        buttons.append(button(mark + name, f"qz:{i}"))
+    rows = in_rows(buttons)
+    last_row = [button("💾 Save", "qzsave")]
+    if not quiz["first"]:
+        last_row.append(button("❌ Cancel", "home"))
+    rows.append(last_row)
+    return InlineKeyboardMarkup(rows)
+
+
+async def open_quiz(context, chat_id, user_id, first):
+    existing = database.get_categories(user_id)
+    custom = [name for name in existing if name not in DEFAULT_CATEGORIES]
+    options = list(DEFAULT_CATEGORIES) + custom      # the person's own ones are shown too
+    selected = {i for i, name in enumerate(options) if name in existing}
+    # Sticky note: the options on screen and which ones are ticked
+    context.user_data["quiz"] = {"options": options, "selected": selected, "first": first}
+    await show(context, chat_id, quiz_text(), quiz_keyboard(context.user_data["quiz"]))
+
+
+async def quiz_toggle(context, chat_id, user_id, index):
+    quiz = context.user_data.get("quiz")
+    if quiz is None or index >= len(quiz["options"]):
+        await open_menu(context, chat_id, user_id, "That screen expired.")
+        return
+    if index in quiz["selected"]:
+        quiz["selected"].remove(index)      # untick = remove it from my list
+    else:
+        quiz["selected"].add(index)
+    await show(context, chat_id, quiz_text(), quiz_keyboard(quiz))
+
+
+async def quiz_add_custom(context, chat_id, text):
+    """The person typed a new category name while the quiz is open."""
+    quiz = context.user_data["quiz"]
+    if not 1 <= len(text) <= 20:
+        notice = "⚠️ Please use a name between 1 and 20 characters."
+    else:
+        match = None
+        for i, name in enumerate(quiz["options"]):
+            if plain(name) == text.lower():
+                match = i
+        if match is not None:
+            quiz["selected"].add(match)
+            notice = f"✅ {quiz['options'][match]} is already in the list, so I ticked it."
+        elif len(quiz["options"]) >= MAX_OPTIONS:
+            notice = "⚠️ That is the maximum number of categories."
+        else:
+            name = "📌 " + text[0].upper() + text[1:]
+            quiz["options"].append(name)
+            quiz["selected"].add(len(quiz["options"]) - 1)
+            notice = f"➕ Added {name}"
+    await show(context, chat_id, quiz_text(notice), quiz_keyboard(quiz))
+
+
+async def quiz_save(context, chat_id, user_id):
+    quiz = context.user_data.get("quiz")
+    if quiz is None:
+        await open_menu(context, chat_id, user_id, "That screen expired.")
+        return
+    chosen = [quiz["options"][i] for i in sorted(quiz["selected"])]
+    database.save_categories(user_id, chosen)
+    context.user_data.pop("quiz", None)      # throw the sticky note away
+    await open_menu(context, chat_id, user_id, f"🎉 Saved! You have {len(chosen)} categories.")
+
+
+# ---------------- Cash expense (one message that changes) ----------------
+
+CASH_AMOUNT_TEXT = "💵 Cash expense\n\nHow much did you spend?\nType the amount, for example: 12.50"
+
+
+async def start_cash(context, chat_id, user_id):
+    if not database.get_categories(user_id):
+        await open_menu(context, chat_id, user_id)
+        return
+    context.user_data["mode"] = "cash_amount"
+    await show(context, chat_id, CASH_AMOUNT_TEXT, cancel_keyboard())
+
+
+async def cash_amount_received(context, chat_id, text):
     amount = parse_amount(text)
     if amount is None:
-        await update.effective_message.reply_text(
-            "I need a number above 0, like 12.50. Try again 🙂",
-            reply_markup=cancel_button(),
+        await show(
+            context, chat_id,
+            f"⚠️ I couldn't read “{text[:15]}” as an amount. Use a number above 0.\n\n"
+            + CASH_AMOUNT_TEXT,
+            cancel_keyboard(),
         )
         return
     context.user_data["cash"] = {"amount": amount}
     context.user_data["mode"] = "cash_what"
-    await update.effective_message.reply_text(
-        f"💵 ${amount:.2f}\nWhat was it for? For example: Tacos",
-        reply_markup=cancel_button(),
+    await show(
+        context, chat_id,
+        f"💵 ${amount:.2f}\n\nWhat was it for?\nType it, for example: Tacos",
+        cancel_keyboard(),      # only THIS step has a Cancel button
     )
 
 
-async def cash_what_received(update, context, text):
-    amount = context.user_data["cash"]["amount"]
+async def cash_what_received(context, chat_id, user_id, text):
+    cash = context.user_data.get("cash")
+    if cash is None:
+        await start_cash(context, chat_id, user_id)
+        return
+    categories = database.get_categories(user_id)
     merchant = text[:40]
-    categories = database.get_categories(update.effective_user.id)
     # Sticky note: remember this expense until the person taps a category
     context.user_data["pending"] = {
-        "amount": amount, "merchant": merchant, "choices": categories,
+        "amount": cash["amount"], "merchant": merchant, "choices": categories,
     }
     context.user_data.pop("mode", None)
     context.user_data.pop("cash", None)
-    await update.effective_message.reply_text(
-        f"💳 ${amount:.2f} · {merchant}\nPick a category:",
-        reply_markup=category_keyboard(categories),
+    await show(
+        context, chat_id,
+        f"💳 ${cash['amount']:.2f} · {merchant}\n\nPick a category:",
+        category_keyboard(categories),
     )
 
 
-async def category_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Runs when the person taps a category button."""
-    query = update.callback_query
-    await query.answer()   # tells Telegram "button press received"
-
+async def category_chosen(context, chat_id, user_id, index):
     pending = context.user_data.get("pending")
-    index = int(query.data.split(":", 1)[1])
     if pending is None or index >= len(pending["choices"]):
-        await query.edit_message_text("That expense expired. Tap ➕ Cash expense to try again.")
+        await open_menu(context, chat_id, user_id,
+                        "That expense expired. Tap ➕ Cash expense to try again.")
         return
-
     category = pending["choices"][index]
-    database.add_expense(
-        update.effective_user.id, pending["amount"], pending["merchant"], category
+    database.add_expense(user_id, pending["amount"], pending["merchant"], category)
+    context.user_data.pop("pending", None)    # throw the sticky note away
+    await open_menu(
+        context, chat_id, user_id,
+        f"✅ Saved: ${pending['amount']:.2f} · {pending['merchant']} · {category}",
     )
-    del context.user_data["pending"]   # throw the sticky note away
-    await query.edit_message_text(
-        f"✅ Saved: ${pending['amount']:.2f} · {pending['merchant']} · {category}"
-    )
 
 
-async def undo_answered(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """The person answered 'Remove it?' with Yes or Keep."""
-    query = update.callback_query
-    await query.answer()
-    if query.data == "undo:no":
-        await query.edit_message_text("👍 Kept it.")
+# ---------------- Last purchase and My expenses ----------------
+
+async def show_last(context, chat_id, user_id):
+    row = database.get_last_expense(user_id)
+    if row is None:
+        notice = "No expenses yet."
+    else:
+        amount, merchant, category, created_at = row
+        notice = (f"🧾 Last purchase\n{merchant} · ${amount:.2f} · {category}\n"
+                  f"🕒 {pretty_time(created_at)}")
+    await open_menu(context, chat_id, user_id, notice)
+
+
+async def show_list_menu(context, chat_id):
+    keyboard = InlineKeyboardMarkup([
+        [button("📅 This week", "view:week"), button("🗓️ This month", "view:month")],
+        [button("🔢 Latest 20", "view:latest")],
+        [button("🏠 Menu", "home")],
+    ])
+    await show(context, chat_id, "📋 My expenses\n\nWhich period would you like to see?", keyboard)
+
+
+async def show_expenses(context, chat_id, user_id, period):
+    now = datetime.now()
+    if period == "week":
+        start = report.current_week_start(now)
+        rows = database.get_expenses_between(
+            user_id, start.isoformat(timespec="seconds"), report.FAR_FUTURE)
+        title = "This week (since " + start.strftime("%a %b %d, %I:%M %p") + ")"
+    elif period == "month":
+        start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        rows = database.get_expenses_between(
+            user_id, start.isoformat(timespec="seconds"), report.FAR_FUTURE)
+        title = now.strftime("%B %Y")
+    else:
+        rows = list(reversed(database.get_recent_expenses(user_id, 20)))
+        title = "Latest 20 expenses"
+    keyboard = InlineKeyboardMarkup([[button("⬅️ Back", "list"), button("🏠 Menu", "home")]])
+    await show(context, chat_id, report.table_message(title, rows), keyboard, parse_mode="HTML")
+
+
+# ---------------- Delete any expense ----------------
+
+async def show_delete_list(context, chat_id, user_id, page, notice=None):
+    total = database.count_expenses(user_id)
+    if total == 0:
+        await open_menu(context, chat_id, user_id, notice or "No expenses to delete yet.")
         return
-    removed = database.delete_last_expense(update.effective_user.id)
-    if removed is None:
-        await query.edit_message_text("Nothing to remove.")
+    last_page = (total - 1) // PAGE_SIZE
+    page = max(0, min(page, last_page))
+    rows = database.get_recent_expenses(user_id, PAGE_SIZE, page * PAGE_SIZE)
+
+    keyboard = []
+    for expense_id, amount, merchant, _category, created_at in rows:
+        when = datetime.fromisoformat(created_at).strftime("%b %d")
+        label = f"{when} · {merchant[:16]} · ${amount:.2f}"
+        keyboard.append([button(label, f"dsel:{expense_id}:{page}")])
+    arrows = []
+    if page > 0:
+        arrows.append(button("◀ Newer", f"dp:{page - 1}"))
+    if page < last_page:
+        arrows.append(button("Older ▶", f"dp:{page + 1}"))
+    if arrows:
+        keyboard.append(arrows)
+    keyboard.append([button("🏠 Menu", "home")])
+
+    text = (f"🗑️ Delete an expense\n\nTap the one you want to remove:\n"
+            f"(page {page + 1} of {last_page + 1})")
+    if notice:
+        text = notice + "\n\n" + text
+    await show(context, chat_id, text, InlineKeyboardMarkup(keyboard))
+
+
+async def confirm_delete(context, chat_id, user_id, expense_id, page):
+    row = database.get_expense(user_id, expense_id)
+    if row is None:
+        await show_delete_list(context, chat_id, user_id, page, "That expense was already removed.")
         return
-    amount, merchant = removed
-    await query.edit_message_text(f"↩️ Removed: {merchant} · ${amount:.2f}")
+    amount, merchant, category, created_at = row
+    text = (f"Remove this expense?\n\n🧾 {merchant} · ${amount:.2f} · {category}\n"
+            f"🕒 {pretty_time(created_at)}")
+    keyboard = InlineKeyboardMarkup([[
+        button("🗑️ Yes, remove it", f"dyes:{expense_id}:{page}"),
+        button("Keep it", f"dp:{page}"),
+    ]])
+    await show(context, chat_id, text, keyboard)
 
 
-async def cancelled(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
+async def do_delete(context, chat_id, user_id, expense_id, page):
+    row = database.get_expense(user_id, expense_id)
+    if row is None:
+        notice = "That expense was already removed."
+    else:
+        database.delete_expense(user_id, expense_id)
+        amount, merchant, _category, _created_at = row
+        notice = f"↩️ Removed: {merchant} · ${amount:.2f}"
+    await show_delete_list(context, chat_id, user_id, page, notice)
+
+
+# =====================================================================
+#  The three "doors" into the bot: /start, a button tap, typed text
+# =====================================================================
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    user_id = update.effective_user.id
+    database.save_user(user_id, chat_id)
+
+    # Tidy up: remove the typed /start, the old menu message, and the old bottom keyboard
+    await safe_delete(context.bot, chat_id, update.message.message_id)
+    old_panel = context.user_data.pop("panel_id", None)
+    if old_panel is not None:
+        await safe_delete(context.bot, chat_id, old_panel)
+    cleaner = await context.bot.send_message(chat_id, "🧹", reply_markup=ReplyKeyboardRemove())
+    await safe_delete(context.bot, chat_id, cleaner.message_id)
     cancel_flows(context)
-    await query.edit_message_text("❌ Cancelled.")
+
+    if database.get_categories(user_id):
+        await open_menu(context, chat_id, user_id)       # returning person: straight to the menu
+    else:
+        await show_help(context, chat_id)                # new person: how it works first
 
 
-# ---------------- Start the bot ----------------
-database.setup_database()
-app = Application.builder().token(TOKEN).build()
-app.add_handler(CommandHandler("start", start))
-app.add_handler(CallbackQueryHandler(pick_toggled, pattern="^pick:"))
-app.add_handler(CallbackQueryHandler(pick_done, pattern="^pickdone$"))
-app.add_handler(CallbackQueryHandler(setup_done, pattern="^setupdone$"))
-app.add_handler(CallbackQueryHandler(category_chosen, pattern="^cat:"))
-app.add_handler(CallbackQueryHandler(undo_answered, pattern="^undo:"))
-app.add_handler(CallbackQueryHandler(cancelled, pattern="^cancel$"))
-app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_received))
-app.run_polling()
+async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """The receptionist for every button tap."""
+    query = update.callback_query
+    chat_id = query.message.chat_id
+    user_id = update.effective_user.id
+    action, _, arg = query.data.partition(":")
+
+    # Pressing Save with nothing ticked: show a small warning pop-up instead
+    quiz = context.user_data.get("quiz")
+    if action == "qzsave" and quiz is not None and not quiz["selected"]:
+        await query.answer("Pick at least one category first 🙂", show_alert=True)
+        return
+    await query.answer()    # tells Telegram "button press received"
+
+    context.user_data["panel_id"] = query.message.message_id   # this is now our one message
+    if action not in ("qz", "qzsave", "cat"):
+        cancel_flows(context)      # moving to another screen cancels anything unfinished
+
+    if action == "home":
+        await open_menu(context, chat_id, user_id)
+    elif action == "done":
+        await show(context, chat_id,
+                   "👋 Closed. Tap the button whenever you want the menu again.",
+                   InlineKeyboardMarkup([[button("🏠 Open menu", "home")]]))
+    elif action == "help":
+        await show_help(context, chat_id)
+    elif action == "understood":
+        if database.get_categories(user_id):
+            await open_menu(context, chat_id, user_id)
+        else:
+            await open_quiz(context, chat_id, user_id, first=True)
+    elif action == "cats":
+        await open_quiz(context, chat_id, user_id, first=False)
+    elif action == "qz":
+        await quiz_toggle(context, chat_id, user_id, int(arg))
+    elif action == "qzsave":
+        await quiz_save(context, chat_id, user_id)
+    elif action == "cash":
+        await start_cash(context, chat_id, user_id)
+    elif action == "cat":
+        await category_chosen(context, chat_id, user_id, int(arg))
+    elif action == "last":
+        await show_last(context, chat_id, user_id)
+    elif action == "list":
+        await show_list_menu(context, chat_id)
+    elif action == "view":
+        await show_expenses(context, chat_id, user_id, arg)
+    elif action == "dp":
+        await show_delete_list(context, chat_id, user_id, int(arg))
+    elif action == "dsel":
+        expense_id, page = arg.split(":")
+        await confirm_delete(context, chat_id, user_id, int(expense_id), int(page))
+    elif action == "dyes":
+        expense_id, page = arg.split(":")
+        await do_delete(context, chat_id, user_id, int(expense_id), int(page))
+    else:
+        await open_menu(context, chat_id, user_id)
+
+
+async def text_received(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """The host: decides what a typed message is for."""
+    message = update.effective_message
+    chat_id = update.effective_chat.id
+    user_id = update.effective_user.id
+    text = message.text.strip()
+    await safe_delete(context.bot, chat_id, message.message_id)   # keeps the chat tidy
+
+    mode = context.user_data.get("mode")
+    if "quiz" in context.user_data:
+        await quiz_add_custom(context, chat_id, text)
+    elif mode == "cash_amount":
+        await cash_amount_received(context, chat_id, text)
+    elif mode == "cash_what":
+        await cash_what_received(context, chat_id, user_id, text)
+    else:
+        await open_menu(context, chat_id, user_id, "Please use the buttons 👇")
+
+
+# =====================================================================
+#  Start the bot
+# =====================================================================
+
+async def post_init(application):
+    # Adds a "Menu" button next to the text box that opens the bot with one tap
+    await application.bot.set_my_commands([BotCommand("start", "🏠 Open the menu")])
+
+
+def main():
+    database.setup_database()
+    app = Application.builder().token(TOKEN).post_init(post_init).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CallbackQueryHandler(on_button))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_received))
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()
